@@ -24,10 +24,10 @@ const envSchema = z.object({
   // OpenAI (TTS)
   OPENAI_API_KEY: z.string().optional(),
   WORKSPACE_DIR: z.string().default(process.env.HOME || '.'),
-  CLAUDE_EXECUTABLE_PATH: z.string().default('claude'),
+  CLAUDE_EXECUTABLE_PATH: z.string().default('/opt/homebrew/bin/claude'),
   CLAUDE_USE_BUNDLED_EXECUTABLE: z
     .string()
-    .default('true')
+    .default('false')
     .transform((val) => val.toLowerCase() === 'true'),
   CLAUDE_SDK_LOG_LEVEL: z.enum(['off', 'basic', 'verbose', 'trace']).default('basic'),
   CLAUDE_SDK_INCLUDE_PARTIAL: z
@@ -199,6 +199,13 @@ const envSchema = z.object({
     .string()
     .default('0')
     .transform((val) => parseInt(val, 10)), // 0 = disabled
+  // Scheduler: scheduled jobs and recurring tasks
+  SCHEDULER_ENABLED: z.string().default('true').transform(toBool),
+  SCHEDULER_DB_PATH: z.string().default(''),
+  // History logging: JSONL conversation logs
+  HISTORY_LOG_ENABLED: z.string().default('true').transform(toBool),
+  // Memory search: FTS5 index over history + memory files
+  MEMORY_SEARCH_ENABLED: z.string().default('true').transform(toBool),
 });
 
 const parsed = envSchema.safeParse(process.env);

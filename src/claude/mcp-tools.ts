@@ -15,6 +15,15 @@ import { config } from '../config.js';
 import { sessionManager } from './session-manager.js';
 import { getWorkspaceRoot, isPathWithinRoot } from '../utils/workspace-guard.js';
 
+// Lazy imports for scheduler (isolated -- Telegram Rule)
+async function importScheduler() {
+  return import('../scheduler/scheduler.js');
+}
+
+async function importMemorySearch() {
+  return import('../scheduler/memory-search.js');
+}
+
 // Lazy imports to avoid circular deps and unnecessary module loading
 async function importReddit() {
   return import('../reddit/redditfetch.js');
@@ -65,19 +74,29 @@ function buildToolList(toolsCtx: McpToolsContext) {
   ];
 
   if (config.REDDIT_ENABLED) {
-    tools.push(fetchRedditTool(toolsCtx));
+    // tools.push(fetchRedditTool(toolsCtx));
   }
 
   if (config.MEDIUM_ENABLED) {
-    tools.push(fetchMediumTool(toolsCtx));
+    // tools.push(fetchMediumTool(toolsCtx));
   }
 
   if (config.EXTRACT_ENABLED) {
-    tools.push(extractMediaTool(toolsCtx));
+    // tools.push(extractMediaTool(toolsCtx));
   }
 
   if (config.TELEGRAPH_ENABLED) {
-    tools.push(publishTelegraphTool(toolsCtx));
+    // tools.push(publishTelegraphTool(toolsCtx));
+  }
+
+  if (config.SCHEDULER_ENABLED) {
+    tools.push(scheduleJobTool(toolsCtx));
+    tools.push(listJobsTool(toolsCtx));
+    tools.push(cancelJobTool(toolsCtx));
+  }
+
+  if (config.MEMORY_SEARCH_ENABLED) {
+    tools.push(memorySearchTool(toolsCtx));
   }
 
   return tools;
@@ -300,6 +319,140 @@ function extractMediaTool(toolsCtx: McpToolsContext) {
     }
   );
 }
+
+// ── Scheduler Tools ───────────────────────────────────────────────────
+
+function scheduleJobTool(toolsCtx: McpToolsContext) {
+  return tool(
+    'claudegram_schedule_job',
+    'Schedule a reminder or Claude agent task. Reminders send text at the scheduled time. Claude jobs run a prompt through the agent. Supports one-time, cron, and interval schedules.',
+    {
+      name: z.string().describe('Short name for the job (e.g. "morning briefing")'),
+      job_type: z.enum(['reminder', 'claude']).describe('"reminder" sends text directly, "claude" runs prompt through the agent'),
+      prompt: z.string().describe('Text to send (reminder) or prompt to execute (claude)'),
+      schedule_type: z.enum(['once', 'cron', 'interval']).describe('Schedule type'),
+      schedule_data: z.string().describe('JSON: once={"runAt":"ISO"}, cron={"cron":"0 9 * * *"}, interval={"seconds":300}'),
+      auto_remove: z.boolean().optional().describe('For claude jobs: remove when response contains CONDITION_MET'),
+      notify_on_check: z.boolean().optional().describe('Send a message when scheduled check runs (default: true)'),
+    },
+    async ({ name, job_type, prompt, schedule_type, schedule_data, auto_remove, notify_on_check }) => {
+      try {
+        const { createJob } = await importScheduler();
+        const jobId = createJob({
+          chatId: toolsCtx.sessionKey,
+          name,
+          jobType: job_type,
+          prompt,
+          scheduleType: schedule_type,
+          scheduleData: schedule_data,
+          autoRemove: auto_remove,
+          notifyOnCheck: notify_on_check,
+        });
+        return {
+          content: [{ type: 'text' as const, text: `Job #${jobId} "${name}" scheduled (${schedule_type}).` }],
+        };
+      } catch (error) {
+        return {
+          content: [{ type: 'text' as const, text: `Schedule error: ${error instanceof Error ? error.message : String(error)}` }],
+          isError: true,
+        };
+      }
+    }
+  );
+}
+
+function listJobsTool(toolsCtx: McpToolsContext) {
+  return tool(
+    'claudegram_list_jobs',
+    'List all active scheduled jobs for this chat.',
+    {},
+    async () => {
+      try {
+        const { listJobs, formatJob } = await importScheduler();
+        const jobs = listJobs(toolsCtx.sessionKey);
+        if (jobs.length === 0) {
+          return { content: [{ type: 'text' as const, text: 'No active scheduled jobs.' }] };
+        }
+        const formatted = jobs.map(j => formatJob(j)).join('\n');
+        return { content: [{ type: 'text' as const, text: formatted }] };
+      } catch (error) {
+        return {
+          content: [{ type: 'text' as const, text: `List jobs error: ${error instanceof Error ? error.message : String(error)}` }],
+          isError: true,
+        };
+      }
+    }
+  );
+}
+
+function cancelJobTool(_toolsCtx: McpToolsContext) {
+  return tool(
+    'claudegram_cancel_job',
+    'Cancel a scheduled job by its ID. Use claudegram_list_jobs first to find the job ID.',
+    {
+      job_id: z.number().describe('The job ID to cancel'),
+    },
+    async ({ job_id }) => {
+      try {
+        const { cancelJob } = await importScheduler();
+        const success = cancelJob(job_id);
+        if (success) {
+          return { content: [{ type: 'text' as const, text: `Job #${job_id} cancelled.` }] };
+        }
+        return {
+          content: [{ type: 'text' as const, text: `Job #${job_id} not found or already inactive.` }],
+          isError: true,
+        };
+      } catch (error) {
+        return {
+          content: [{ type: 'text' as const, text: `Cancel error: ${error instanceof Error ? error.message : String(error)}` }],
+          isError: true,
+        };
+      }
+    }
+  );
+}
+
+// ── Memory Search Tool ────────────────────────────────────────────────
+
+function memorySearchTool(_toolsCtx: McpToolsContext) {
+  return tool(
+    'claudegram_memory_search',
+    'Search conversation history and memory files using keyword search (FTS5/BM25). Returns relevant chunks from past conversations and MEMORY.md files.',
+    {
+      query: z.string().describe('Search query (keywords work best)'),
+      limit: z.number().optional().describe('Max results to return (default: 10)'),
+    },
+    async ({ query, limit }) => {
+      try {
+        const { search, getStats } = await importMemorySearch();
+        const results = search(query, limit || 10);
+        const stats = getStats();
+
+        if (results.length === 0) {
+          return {
+            content: [{ type: 'text' as const, text: `No results for "${query}" (${stats.totalChunks} chunks indexed).` }],
+          };
+        }
+
+        const formatted = results.map((r, i) =>
+          `--- Result ${i + 1} [${r.source}] ---\n${r.chunk_text}`
+        ).join('\n\n');
+
+        return {
+          content: [{ type: 'text' as const, text: `${results.length} results for "${query}":\n\n${formatted}` }],
+        };
+      } catch (error) {
+        return {
+          content: [{ type: 'text' as const, text: `Memory search error: ${error instanceof Error ? error.message : String(error)}` }],
+          isError: true,
+        };
+      }
+    }
+  );
+}
+
+// ── Content Tools ─────────────────────────────────────────────────────
 
 function publishTelegraphTool(_toolsCtx: McpToolsContext) {
   return tool(

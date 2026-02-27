@@ -134,13 +134,82 @@ type TelegraphNode = string | {
  * Supported tags: a, aside, b, blockquote, br, code, em, figcaption, figure,
  * h3, h4, hr, i, iframe, img, li, ol, p, pre, s, strong, u, ul, video
  */
+/**
+ * Parse a list item line and return its indent level (0, 1, 2, ...) and type.
+ * Returns null if the line is not a list item.
+ */
+function parseListLine(line: string): { indent: number; type: 'ul' | 'ol'; content: string } | null {
+  // Unordered: optional whitespace + [-*+] + space
+  const ulMatch = line.match(/^(\s*)([-*+])\s+(.*)/);
+  if (ulMatch) {
+    const spaces = ulMatch[1].length;
+    // 2 spaces = 1 indent level (common markdown convention)
+    return { indent: Math.floor(spaces / 2), type: 'ul', content: ulMatch[3] };
+  }
+  // Ordered: optional whitespace + digit(s) + . + space
+  const olMatch = line.match(/^(\s*)(\d+)\.\s+(.*)/);
+  if (olMatch) {
+    const spaces = olMatch[1].length;
+    return { indent: Math.floor(spaces / 2), type: 'ol', content: olMatch[3] };
+  }
+  return null;
+}
+
+/**
+ * Build a nested list structure from a flat array of list items with indent levels.
+ * Returns the root list node(s).
+ */
+function buildNestedList(
+  items: Array<{ indent: number; type: 'ul' | 'ol'; content: string }>
+): TelegraphNode[] {
+  if (items.length === 0) return [];
+
+  // Stack tracks the current nesting: each entry is { listNode, indent }
+  type StackEntry = { listNode: { tag: 'ul' | 'ol'; children: TelegraphNode[] }; indent: number };
+  const rootType = items[0].type;
+  const rootList: { tag: 'ul' | 'ol'; children: TelegraphNode[] } = { tag: rootType, children: [] };
+  const stack: StackEntry[] = [{ listNode: rootList, indent: 0 }];
+
+  for (const item of items) {
+    const { indent, type, content } = item;
+    const liNode: { tag: 'li'; children: TelegraphNode[] } = {
+      tag: 'li',
+      children: parseInline(content)
+    };
+
+    if (indent > stack[stack.length - 1].indent) {
+      // Deeper indent: create a new sub-list inside the last <li>
+      const newList: { tag: 'ul' | 'ol'; children: TelegraphNode[] } = { tag: type, children: [] };
+      const parentList = stack[stack.length - 1].listNode;
+      const lastLi = parentList.children[parentList.children.length - 1];
+      if (lastLi && typeof lastLi !== 'string' && lastLi.tag === 'li') {
+        // Append the sub-list to the last li's children
+        if (!lastLi.children) lastLi.children = [];
+        lastLi.children.push(newList);
+      }
+      stack.push({ listNode: newList, indent });
+      newList.children.push(liNode);
+    } else if (indent < stack[stack.length - 1].indent) {
+      // Shallower indent: pop stack until we find the right level
+      while (stack.length > 1 && stack[stack.length - 1].indent > indent) {
+        stack.pop();
+      }
+      stack[stack.length - 1].listNode.children.push(liNode);
+    } else {
+      // Same level
+      stack[stack.length - 1].listNode.children.push(liNode);
+    }
+  }
+
+  return [rootList];
+}
+
 function markdownToNodes(markdown: string): TelegraphNode[] {
   const nodes: TelegraphNode[] = [];
   const lines = markdown.split('\n');
   let inCodeBlock = false;
   let codeBlockContent = '';
-  let inList: 'ul' | 'ol' | null = null;
-  let listItems: TelegraphNode[] = [];
+  let pendingListItems: Array<{ indent: number; type: 'ul' | 'ol'; content: string }> = [];
   let pendingParagraphLines: string[] = [];
   let tableHeaders: string[] = [];
 
@@ -156,10 +225,9 @@ function markdownToNodes(markdown: string): TelegraphNode[] {
   };
 
   const flushList = () => {
-    if (inList && listItems.length > 0) {
-      nodes.push({ tag: inList, children: listItems });
-      listItems = [];
-      inList = null;
+    if (pendingListItems.length > 0) {
+      nodes.push(...buildNestedList(pendingListItems));
+      pendingListItems = [];
     }
   };
 
@@ -229,27 +297,11 @@ function markdownToNodes(markdown: string): TelegraphNode[] {
       continue;
     }
 
-    // Unordered list items
-    if (line.match(/^[\s]*[-*+]\s+/)) {
+    // List items (unordered and ordered, with nesting support)
+    const listLine = parseListLine(line);
+    if (listLine) {
       flushParagraph();
-      if (inList !== 'ul') {
-        flushList();
-        inList = 'ul';
-      }
-      const content = line.replace(/^[\s]*[-*+]\s+/, '');
-      listItems.push({ tag: 'li', children: parseInline(content) });
-      continue;
-    }
-
-    // Ordered list items
-    const orderedMatch = line.match(/^[\s]*(\d+)\.\s+(.*)$/);
-    if (orderedMatch) {
-      flushParagraph();
-      if (inList !== 'ol') {
-        flushList();
-        inList = 'ol';
-      }
-      listItems.push({ tag: 'li', children: parseInline(orderedMatch[2]) });
+      pendingListItems.push(listLine);
       continue;
     }
 

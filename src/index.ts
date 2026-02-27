@@ -3,6 +3,9 @@ import { createBot } from './bot/bot.js';
 import { config } from './config.js';
 import { preventSleep, allowSleep } from './utils/caffeinate.js';
 import { stopCleanup } from './telegram/deduplication.js';
+import { initScheduler, stopScheduler } from './scheduler/scheduler.js';
+import { sendToAgent } from './claude/agent.js';
+import { sessionManager } from './claude/session-manager.js';
 
 async function main() {
   console.log('🤖 Starting Claudegram...');
@@ -18,6 +21,20 @@ async function main() {
   await bot.init();
   console.log(`✅ Bot started as @${bot.botInfo.username}`);
   console.log('📱 Send /start in Telegram to begin');
+
+  // Initialize scheduler for scheduled/recurring tasks
+  if (config.SCHEDULER_ENABLED) {
+    const schedulerExecutor = async (chatId: string, prompt: string): Promise<string> => {
+      // Ensure a session exists for scheduled jobs (they run outside normal message flow)
+      const session = sessionManager.getSession(chatId);
+      if (!session) {
+        sessionManager.createSession(chatId, config.WORKSPACE_DIR);
+      }
+      const response = await sendToAgent(chatId, prompt, {});
+      return response.text;
+    };
+    initScheduler(bot, schedulerExecutor);
+  }
 
   // Start concurrent runner — updates are processed in parallel,
   // with per-chat ordering enforced by the sequentialize middleware in bot.ts.
